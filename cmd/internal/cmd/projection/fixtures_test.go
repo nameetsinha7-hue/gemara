@@ -4,64 +4,76 @@ package projection
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/goccy/go-yaml"
 )
 
-// repoFixtures mirrors the `expect: ok` rows of test/test-data/fixtures.yaml,
+type repoFixture struct {
+	file   string // relative to the repository root
+	schema string
+}
+
+// loadValidFixtures reads the `expect: ok` rows of test/test-data/fixtures.yaml,
 // whose files test/manifest_test.go validates against the CUE. Every one of
 // them is a document the schema is meant to accept, so the generated OpenAPI
 // must accept it too: where the two disagree, the projection — not the
 // fixture — is wrong.
-//
-// Keep this list in step with those rows.
-var repoFixtures = []struct {
-	file   string // relative to the repository root
-	schema string
-}{
-	{"test/test-data/good-ccc.yaml", "ControlCatalog"},
-	{"test/test-data/good-ccc.json", "ControlCatalog"},
-	{"test/test-data/good-osps.yml", "ControlCatalog"},
-	{"test/test-data/good-lifecycle.yaml", "ControlCatalog"},
-	{"test/test-data/nested-good-ccc.yaml", "ControlCatalog"},
-	{"test/test-data/nested-empty.yaml", "ControlCatalog"},
-	{"test/test-data/good-aigf.yaml", "GuidanceCatalog"},
-	{"test/test-data/good-guidance-see-also.yaml", "GuidanceCatalog"},
-	{"test/test-data/good-aigf-principles.yaml", "PrincipleCatalog"},
-	{"test/test-data/good-aigf-vectors.yaml", "VectorCatalog"},
-	{"test/test-data/good-threat-catalog.yaml", "ThreatCatalog"},
-	{"test/test-data/good-capability-catalog.yaml", "CapabilityCatalog"},
-	{"test/test-data/good-vector-owasp-mapping.yaml", "MappingDocument"},
-	{"test/test-data/good-risk-catalog.yaml", "RiskCatalog"},
-	{"test/test-data/good-risk-catalog-stakeholders.yaml", "RiskCatalog"},
-	{"test/test-data/good-policy.yaml", "Policy"},
-	{"test/test-data/good-security-policy.yml", "Policy"},
-	{"test/test-data/good-policy-retention.yaml", "Policy"},
-	{"test/test-data/good-policy-risks.yaml", "Policy"},
-	{"test/test-data/good-policy-accepted-only-risks.yaml", "Policy"},
-	{"test/test-data/good-policy-applicability-groups.yaml", "Policy"},
-	{"test/test-data/good-policy-stakeholders.yaml", "Policy"},
-	{"test/test-data/good-mapping-document.yaml", "MappingDocument"},
-	{"test/test-data/good-aigf-nist-mapping.yaml", "MappingDocument"},
-	{"test/test-data/good-mapping-strength-boundaries.yaml", "MappingDocument"},
-	{"test/test-data/good-lexicon.yaml", "Lexicon"},
-	{"test/test-data/pvtr-baseline-scan.yaml", "EvaluationLog"},
-	{"test/test-data/good-evaluation-log-unstarted.yaml", "EvaluationLog"},
-	{"test/test-data/good-evaluation-log-evidence.yaml", "EvaluationLog"},
-	{"test/test-data/good-enforcement-log.yaml", "EnforcementLog"},
-	{"test/test-data/good-audit-log.yaml", "AuditLog"},
-	{"test/test-data/good-audit-log-coordinate-and-entry-id.yaml", "AuditLog"},
-	{"test/test-data/good-audit-log-retention.yaml", "AuditLog"},
-	{"examples/ai-agent/ai-agent-capability-catalog.yaml", "CapabilityCatalog"},
-	{"test/test-data/fragments/good-digest-blake3.yaml", "Digest"},
-	{"test/test-data/fragments/good-digest-misspelt-algorithm.yaml", "Digest"},
-	{"test/test-data/fragments/good-digest-sha512.yaml", "Digest"},
-	{"test/test-data/fragments/good-digest-unknown-algorithm.yaml", "Digest"},
-	{"examples/ai-agent/atr-categories-to-capabilities-mapping.yaml", "MappingDocument"},
+func loadValidFixtures(t *testing.T) []repoFixture {
+	t.Helper()
+	path := filepath.Join("../../../..", "test", "test-data", "fixtures.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("cannot read fixture manifest: %v", err)
+	}
+	fixtures, err := parseValidFixtures(data)
+	if err != nil {
+		t.Fatalf("cannot parse fixture manifest %s: %v", path, err)
+	}
+	return fixtures
+}
+
+func parseValidFixtures(data []byte) ([]repoFixture, error) {
+	var manifest struct {
+		Fixtures []struct {
+			Files      []string `yaml:"files"`
+			Definition string   `yaml:"definition"`
+			Schema     struct {
+				Expect string `yaml:"expect"`
+			} `yaml:"schema"`
+		} `yaml:"fixtures"`
+	}
+	if err := yaml.Unmarshal(data, &manifest); err != nil {
+		return nil, err
+	}
+
+	var fixtures []repoFixture
+	for _, row := range manifest.Fixtures {
+		switch row.Schema.Expect {
+		case "ok":
+		case "invalid":
+			continue
+		default:
+			return nil, fmt.Errorf("%v: unexpected schema.expect %q", row.Files, row.Schema.Expect)
+		}
+		if len(row.Files) != 1 || row.Files[0] == "" {
+			return nil, fmt.Errorf("%v: schema outcomes are per file; want 1 non-empty file per row", row.Files)
+		}
+		schema, ok := strings.CutPrefix(row.Definition, "#")
+		if !ok || schema == "" {
+			return nil, fmt.Errorf("%s: definition %q must start with #", row.Files[0], row.Definition)
+		}
+		fixtures = append(fixtures, repoFixture{
+			file:   row.Files[0],
+			schema: schema,
+		})
+	}
+	return fixtures, nil
 }
 
 // jsonValue reads a YAML or JSON fixture and returns it with the types
@@ -128,6 +140,7 @@ func TestRepoFixturesValidateAgainstTheDocument(t *testing.T) {
 		t.Fatal("the generated document has no component schemas")
 	}
 
+	repoFixtures := loadValidFixtures(t)
 	checked := 0
 	for _, f := range repoFixtures {
 		t.Run(filepath.Base(f.file)+"/"+f.schema, func(t *testing.T) {
@@ -135,7 +148,7 @@ func TestRepoFixturesValidateAgainstTheDocument(t *testing.T) {
 			if !ok {
 				t.Fatalf("schema %s is not in the generated document", f.schema)
 			}
-			value := jsonValue(t, filepath.Join("../../../..", f.file))
+			value := jsonValue(t, filepath.Join("../../../..", filepath.FromSlash(f.file)))
 			err := ref.Value.VisitJSON(value)
 			if reason, known := knownFixtureGaps[f.file]; known {
 				// A gap that has closed must not stay allowlisted, or the next
@@ -159,4 +172,89 @@ func TestRepoFixturesValidateAgainstTheDocument(t *testing.T) {
 	if checked < 20 {
 		t.Fatalf("only %d fixtures are gated; the list has been truncated", checked)
 	}
+}
+
+func TestParseValidFixtures(t *testing.T) {
+	t.Run("filters expect ok and strips hash", func(t *testing.T) {
+		manifest := `
+fixtures:
+  - files: [test/test-data/good-ccc.yaml]
+    definition: '#ControlCatalog'
+    description: valid control catalog
+    schema:
+      expect: ok
+  - files: [test/test-data/bad.yaml]
+    definition: '#ControlCatalog'
+    description: bad control catalog
+    schema:
+      expect: invalid
+      cue-error: title
+  - files: [examples/example.yaml]
+    definition: '#Policy'
+    description: valid policy
+    schema:
+      expect: ok
+`
+		got, err := parseValidFixtures([]byte(manifest))
+		if err != nil {
+			t.Fatalf("parseValidFixtures returned unexpected error: %v", err)
+		}
+		want := []repoFixture{
+			{file: "test/test-data/good-ccc.yaml", schema: "ControlCatalog"},
+			{file: "examples/example.yaml", schema: "Policy"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %d fixtures, want %d: %+v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("fixture[%d] = %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("rejects malformed rows", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			manifest string
+		}{
+			{
+				name: "missing hash on definition",
+				manifest: `
+fixtures:
+  - files: [test/test-data/good.yaml]
+    definition: 'ControlCatalog'
+    schema:
+      expect: ok
+`,
+			},
+			{
+				name: "unexpected expect value",
+				manifest: `
+fixtures:
+  - files: [test/test-data/good.yaml]
+    definition: '#ControlCatalog'
+    schema:
+      expect: maybe
+`,
+			},
+			{
+				name: "multiple files on one row",
+				manifest: `
+fixtures:
+  - files: [a.yaml, b.yaml]
+    definition: '#ControlCatalog'
+    schema:
+      expect: ok
+`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := parseValidFixtures([]byte(tc.manifest)); err == nil {
+					t.Fatal("expected error, got nil")
+				}
+			})
+		}
+	})
 }
